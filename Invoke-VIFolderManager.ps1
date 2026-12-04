@@ -2,8 +2,8 @@
 
 <#
 .SYNOPSIS
-    Export and import vCenter inventory folder structures (VM, Host, Datastore
-    and Network folders) interactively.
+    Export, import, compare and revert vCenter inventory folder structures
+    (VM, Host, Datastore and Network folders) interactively.
 
 .DESCRIPTION
     Connects to a vCenter Server and presents interactive menus to select the
@@ -18,16 +18,29 @@
                   datacenter (existing folders are reused, missing ones are
                   created). Optionally moves objects that exist in the target
                   datacenter under the same name into their exported folder,
-                  and re-applies the folder permissions.
+                  and re-applies the folder permissions. A real import writes an
+                  undo journal next to the export file.
+        Compare - Read-only: compare an export with a live datacenter and list
+                  per folder type the folders missing or extra on the target,
+                  objects in another folder or not found, and folder
+                  permissions missing, extra or different. Exit code 3 when
+                  there are differences.
+        Revert  - Undo an import from its undo journal: remove the
+                  permissions it added and put back the ones it replaced,
+                  move objects back to their original folder (only when they
+                  still sit where the import put them), and remove the folders
+                  it created when they are empty, deepest first.
 
     Typical uses: back up the folder layout before changes, rebuild it on a
     new vCenter, and put migrated VMs back into their folders afterwards.
 
     There is deliberately no Delete mode: destroying a vSphere folder also
-    destroys everything inside it, VMs included.
+    destroys everything inside it, VMs included. Revert only removes folders
+    that the import itself created, and only when they are empty.
 
     All activity is written to both the console and a timestamped log file.
-    Use -DryRun to see what Import would change without changing anything.
+    Use -DryRun to see what Import or Revert would change without changing
+    anything.
 
     Credentials are saved as <hostname>.cred next to the script using
     Export-Clixml (DPAPI-protected on Windows, tied to the current user; NOT
@@ -39,7 +52,7 @@
     script) as numbers.
 
 .PARAMETER Mode
-    The operation to perform: Export or Import.
+    The operation to perform: Export, Import, Compare or Revert.
     If omitted, an interactive menu is shown.
 
 .PARAMETER FolderType
@@ -74,6 +87,14 @@
     to say no) an Import runs unattended, without the Proceed question
     (saved credential required); without console input every prompt stops
     the script with a clear message and exit code 2.
+    Compare mode: the export to compare, the same way.
+
+.PARAMETER UndoFile
+    Revert mode: the undo journal to revert (a name or wildcard in the
+    backup directory, or a path), instead of the journal list. Import writes
+    it next to the export file as
+    <export>_import-<datacenter>_<timestamp>.undo.json. With -UndoFile the
+    revert runs without the Proceed question.
 
 .PARAMETER LogDirectory
     Directory to write log files to. Defaults to a "Logs" subfolder next to
@@ -89,6 +110,9 @@
     folder path and the ID of that folder on THIS vCenter (TargetFolderId).
     Run the import before the migration (with -MoveObjects:$false) and the
     list tells HCX which destination folder each VM goes to.
+    Compare mode: write the differences next to the export file,
+    <export>_compare-<datacenter>_<timestamp>.csv: Category, FolderType,
+    Path, ObjectType, Name, Export, Target.
 
 .PARAMETER IncludeSystemFolders
     Export mode: also export the top-level folders that vCenter, the
@@ -105,8 +129,8 @@
     target first (see VIRoleManager). If not specified, Import asks.
 
 .PARAMETER DryRun
-    Import mode: log what would be created, moved and applied without
-    changing anything.
+    Import and Revert mode: log what would be created, moved, applied or
+    removed without changing anything. A dry run writes no undo journal.
 
 .PARAMETER Report
     Export mode: also write an HTML report next to each JSON file (same
@@ -166,12 +190,21 @@
     .\Invoke-VIFolderManager.ps1 -vCenterServer vc02.lab.local -Mode Import -FolderType VM -MoveObjects:$false -ApplyPermissions:$false -Csv
 
 .EXAMPLE
+    # After a migration wave: what differs between the export and the target? (read-only)
+    .\Invoke-VIFolderManager.ps1 -vCenterServer vc02.lab.local -Mode Compare -ExportFile 'Folders_DC01_*' -Datacenter DC01 -FolderType VM -Csv
+
+.EXAMPLE
+    # Preview, then undo an import from its undo journal
+    .\Invoke-VIFolderManager.ps1 -vCenterServer vc02.lab.local -Mode Revert -DryRun
+    .\Invoke-VIFolderManager.ps1 -vCenterServer vc02.lab.local -Mode Revert -UndoFile 'Folders_DC01_*_import-DC01_*.undo.json'
+
+.EXAMPLE
     # Export with an HTML report to check what went into the file
     .\Invoke-VIFolderManager.ps1 -vCenterServer vc01.lab.local -Mode Export -FolderType VM,Host,Datastore,Network -Report
 
 .NOTES
     Script   : Invoke-VIFolderManager.ps1
-    Version  : 1.8.0
+    Version  : 1.9.0
     Author   : Paul van Dieen
     Blog     : https://www.hollebollevsan.nl
     Requires : PowerShell 7.4+, VCF.PowerCLI 9.0+ (or VMware.PowerCLI 13+)
@@ -179,9 +212,30 @@
                2026-11-12), incl. import across the two vCenters. Scale,
                2026-11-19 on 9.1.1: 5000 folders, 500 permissions
                (tests/New-VIFolderScaleSet.ps1, tests/TESTPLAN.md)
+    Exit     : 0 = done, 1 = failures, 2 = no console input for a prompt,
+               3 = Compare found differences
 #>
 
 <# CHANGELOG
+    v1.9.0  2026-12-04  Paul van Dieen
+        - Revert (#22): every real import writes an undo journal next to
+          the export, <export>_import-<datacenter>_<timestamp>.undo.json,
+          with the folders it created, the objects it moved (with their
+          original folder) and the permissions it set (with the one it
+          replaced). New mode Revert (-UndoFile, -DryRun, Proceed question)
+          undoes that in reverse: permissions back, objects back to their
+          original folder when they still sit where the import put them,
+          created folders removed only when empty, deepest first (decided
+          2026-11-25). A folder with content always stays
+        - Compare (#23): new read-only mode. Per folder type: folders
+          missing or extra on the target, objects in another folder or not
+          found, folder permissions missing, extra or with another role or
+          propagate. Console summary, details in the log, -Csv for a delta
+          list; exit code 3 when there are differences
+        - Undo journals (*.undo.json) and compare lists are not offered as
+          exports in the Import and Compare file lists
+
+    v1.8.0  2026-11-27  Paul van Dieen
     v1.8.0  2026-11-27  Paul van Dieen
         - Start without -vCenterServer (W38, as nsx-segment-migration and
           VITagManager 1.5.0): the script asks for the vCenter and lists the
@@ -326,7 +380,7 @@ param(
     [string]$vCenterServer = '',
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet('Export', 'Import')]
+    [ValidateSet('Export', 'Import', 'Compare', 'Revert')]
     [string]$Mode = '',
 
     [Parameter(Mandatory = $false)]
@@ -344,6 +398,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$ExportFile = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$UndoFile = '',
 
     [Parameter(Mandatory = $false)]
     [switch]$IncludeSystemFolders,
@@ -376,7 +433,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$scriptVersion = '1.8.0'
+$scriptVersion = '1.9.0'
 $scriptAuthor  = 'Paul van Dieen'
 $scriptBlogUrl = 'https://www.hollebollevsan.nl'
 $scriptDir     = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -392,8 +449,19 @@ Write-Host ('=' * 62) -ForegroundColor DarkCyan
 if (-not $BackupDirectory) { $BackupDirectory = Join-Path $scriptDir 'Backups' }
 if (-not $LogDirectory)    { $LogDirectory    = Join-Path $scriptDir 'Logs' }
 
-if ($ExportFile -and $Mode -and $Mode -ne 'Import') {
-    Write-Host '  [WARN] -ExportFile is only applied in Import mode and will be ignored.' -ForegroundColor Yellow
+if ($ExportFile -and $Mode -and $Mode -notin @('Import', 'Compare')) {
+    Write-Host '  [WARN] -ExportFile is only applied in Import and Compare mode and will be ignored.' -ForegroundColor Yellow
+}
+if ($UndoFile -and $Mode -and $Mode -ne 'Revert') {
+    Write-Host '  [WARN] -UndoFile is only applied in Revert mode and will be ignored.' -ForegroundColor Yellow
+}
+
+# Files the script writes next to the exports that are not exports themselves:
+# undo journals (#22) and target/compare lists. Left out of the export lists.
+$undoSuffix = '.undo.json'
+function Test-ExportFileName {
+    param([string]$Name)
+    return ($Name -like '*.json' -and $Name -notlike "*$undoSuffix")
 }
 
 # Folder type -> datacenter root folder property and the object types that can
@@ -613,7 +681,8 @@ function Stop-NoConsoleInput {
     Write-Host "`n  [ERROR] No console input available (unattended run?). The script asked: $($Prompt.Trim())" -ForegroundColor Red
     Write-Host '  Pass the choices as parameters instead: -Mode, -Datacenter and -FolderType, plus' -ForegroundColor Yellow
     Write-Host '  -ExportFile, -MoveObjects and -ApplyPermissions for Import (-MoveObjects:$false to' -ForegroundColor Yellow
-    Write-Host '  say no). Save the credential first with one interactive run.' -ForegroundColor Yellow
+    Write-Host '  say no), -ExportFile for Compare, -UndoFile for Revert. Save the credential first' -ForegroundColor Yellow
+    Write-Host '  with one interactive run.' -ForegroundColor Yellow
     $conn = Get-Variable -Name viConn -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($conn) { Disconnect-VIServer -Server $conn -Confirm:$false -ErrorAction SilentlyContinue }
     exit 2
@@ -893,6 +962,8 @@ if (-not $vCenterServer) {
 # instead of PowerShell's error record (W38)
 trap {
     try { Write-Log "Stopped on an unexpected error at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)" -Level ERROR } catch { Write-Host "  [ERROR] $($_.Exception.Message)" -ForegroundColor Red }
+    # Keep what an interrupted import already changed revertable (#22)
+    try { if (Get-Command Save-UndoJournal -ErrorAction SilentlyContinue) { Save-UndoJournal } } catch { }
     try { $script:LogWriter.Dispose() } catch { }
     exit 1
 }
@@ -901,6 +972,8 @@ if (-not $Mode) {
     $modeOptions = @(
         [pscustomobject]@{ Label = 'Export  - save folder trees, membership and permissions to JSON'; Value = 'Export' }
         [pscustomobject]@{ Label = 'Import  - recreate folder trees from JSON (optionally move objects)'; Value = 'Import' }
+        [pscustomobject]@{ Label = 'Compare - read-only: what differs between an export and a datacenter'; Value = 'Compare' }
+        [pscustomobject]@{ Label = 'Revert  - undo an import from its undo journal'; Value = 'Revert' }
     )
     $modeChoice = Select-SingleItem -Items $modeOptions -DisplayProperty 'Label' -Title 'Select operation mode'
     if (-not $modeChoice) {
@@ -968,39 +1041,48 @@ function Select-FileDialog {
     }
 }
 
+# Import and Compare read an export, Revert reads an undo journal (#22, #23);
+# all three pick that file the same way.
+$readsFile = $Mode -in @('Import', 'Compare', 'Revert')
+$fileWord  = if ($Mode -eq 'Revert') { 'undo journal' } else { 'export' }
+
 function Get-BackupCount {
     param([string]$Path)
-    return @(Get-ChildItem -Path $Path -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+    $files = @(Get-ChildItem -Path $Path -Filter '*.json' -File -ErrorAction SilentlyContinue)
+    if ($Mode -eq 'Revert') { return @($files | Where-Object { $_.Name -like "*$undoSuffix" }).Count }
+    return @($files | Where-Object { Test-ExportFileName $_.Name }).Count
 }
 
+$fileParam = if ($Mode -eq 'Revert') { $UndoFile } else { $ExportFile }
 $askBackupDir = -not $PSBoundParameters.ContainsKey('BackupDirectory') -and (
     ($Mode -eq 'Export' -and $Datacenter.Count -eq 0) -or
-    ($Mode -eq 'Import' -and -not $ExportFile))
+    ($readsFile -and -not $fileParam))
 
-# The export file to import when it is chosen directly (#21): a full path in
-# -ExportFile, F (file dialog) or a typed .json path at the backup directory
-# question, or B in the file list. $null means: pick from the backup directory.
+# The export file (or undo journal) when it is chosen directly (#21): a full
+# path in -ExportFile/-UndoFile, F (file dialog) or a typed .json path at the
+# backup directory question, or B in the file list. $null means: pick from
+# the backup directory.
 $importFile = $null
-if ($Mode -eq 'Import' -and $ExportFile -and ([System.IO.Path]::IsPathRooted($ExportFile) -or $ExportFile -match '[\\/]')) {
-    if (-not (Test-Path -LiteralPath $ExportFile -PathType Leaf)) {
-        Write-Host "  [ERROR] Export file not found: $ExportFile" -ForegroundColor Red
+if ($readsFile -and $fileParam -and ([System.IO.Path]::IsPathRooted($fileParam) -or $fileParam -match '[\\/]')) {
+    if (-not (Test-Path -LiteralPath $fileParam -PathType Leaf)) {
+        Write-Host "  [ERROR] File not found: $fileParam" -ForegroundColor Red
         exit 1
     }
-    $importFile = Get-Item -LiteralPath $ExportFile
+    $importFile = Get-Item -LiteralPath $fileParam
     if (-not $PSBoundParameters.ContainsKey('BackupDirectory')) { $BackupDirectory = $importFile.DirectoryName }
 }
 
 if ($askBackupDir) {
     $canBrowse = Test-FolderDialogAvailable
-    $purpose   = if ($Mode -eq 'Import') { 'to import from' } else { 'to export to' }
+    $purpose   = switch ($Mode) { 'Import' { 'to import from' } 'Compare' { 'with the export to compare' } 'Revert' { 'with the undo journals' } default { 'to export to' } }
     while ($true) {
         Write-Host "`n  Backup directory ${purpose}:" -ForegroundColor Cyan
         Write-Host "    $BackupDirectory"
-        if ($Mode -eq 'Import' -and (Test-Path -Path $BackupDirectory -PathType Container)) {
-            Write-Host "    ($(Get-BackupCount $BackupDirectory) export(s) here)" -ForegroundColor DarkGray
+        if ($readsFile -and (Test-Path -Path $BackupDirectory -PathType Container)) {
+            Write-Host "    ($(Get-BackupCount $BackupDirectory) ${fileWord}(s) here)" -ForegroundColor DarkGray
         }
-        $hint = if ($Mode -eq 'Import') {
-            if ($canBrowse) { "  [Enter] use it, [B] browse, [F] pick an export file, or type a folder or .json path ('q' to quit)" }
+        $hint = if ($readsFile) {
+            if ($canBrowse) { "  [Enter] use it, [B] browse, [F] pick an $fileWord file, or type a folder or .json path ('q' to quit)" }
             else { "  [Enter] use it, or type a folder or .json path ('q' to quit)" }
         } elseif ($canBrowse) { "  [Enter] use it, [B] browse, or type a path ('q' to quit)" } else { "  [Enter] use it, or type a path ('q' to quit)" }
         $answer = Read-Input $hint
@@ -1009,25 +1091,25 @@ if ($askBackupDir) {
             exit 0
         }
 
-        # Import: pick the export file itself (#21)
-        if ($Mode -eq 'Import' -and $canBrowse -and $answer -match '^[Ff]$') {
-            $picked = Select-FileDialog -Title 'Select the folder export (.json) to import' -StartPath $BackupDirectory
+        # Import, Compare, Revert: pick the file itself (#21)
+        if ($readsFile -and $canBrowse -and $answer -match '^[Ff]$') {
+            $picked = Select-FileDialog -Title "Select the $fileWord (.json)" -StartPath $BackupDirectory
             if (-not $picked) { Write-Host '  No file chosen.' -ForegroundColor Yellow; continue }
             $importFile = Get-Item -LiteralPath $picked
             $BackupDirectory = $importFile.DirectoryName
-            Write-Host "  [OK]   Export file: $($importFile.FullName)" -ForegroundColor Green
+            Write-Host "  [OK]   File: $($importFile.FullName)" -ForegroundColor Green
             break
         }
-        if ($Mode -eq 'Import' -and $answer -and (Test-Path -LiteralPath $answer.Trim('"', "'") -PathType Leaf)) {
+        if ($readsFile -and $answer -and (Test-Path -LiteralPath $answer.Trim('"', "'") -PathType Leaf)) {
             $importFile = Get-Item -LiteralPath $answer.Trim('"', "'")
             $BackupDirectory = $importFile.DirectoryName
-            Write-Host "  [OK]   Export file: $($importFile.FullName)" -ForegroundColor Green
+            Write-Host "  [OK]   File: $($importFile.FullName)" -ForegroundColor Green
             break
         }
 
         $candidate = $BackupDirectory
         if ($canBrowse -and $answer -match '^[Bb]$') {
-            $desc = if ($Mode -eq 'Import') { 'Select the folder with the folder exports (.json)' } else { 'Select the folder for the folder exports' }
+            $desc = if ($readsFile) { "Select the folder with the ${fileWord}s (.json)" } else { 'Select the folder for the folder exports' }
             $picked = Select-FolderDialog -Description $desc -StartPath $BackupDirectory
             if (-not $picked) { Write-Host '  No folder chosen.' -ForegroundColor Yellow; continue }
             $candidate = $picked
@@ -1036,18 +1118,18 @@ if ($askBackupDir) {
             $candidate = $answer.Trim('"', "'")
         }
 
-        if ($Mode -eq 'Import') {
+        if ($readsFile) {
             if (-not (Test-Path -Path $candidate -PathType Container)) {
                 Write-Host "  Folder not found: $candidate" -ForegroundColor Red
                 continue
             }
             $count = Get-BackupCount $candidate
             if ($count -eq 0) {
-                Write-Host "  No exports (.json) in $candidate. Choose another folder." -ForegroundColor Red
+                Write-Host "  No ${fileWord}s (.json) in $candidate. Choose another folder." -ForegroundColor Red
                 $BackupDirectory = $candidate
                 continue
             }
-            Write-Host "  [OK]   $count export(s) in $candidate." -ForegroundColor Green
+            Write-Host "  [OK]   $count ${fileWord}(s) in $candidate." -ForegroundColor Green
         }
         elseif (Test-Path -Path $candidate -PathType Leaf) {
             Write-Host "  That is a file, not a folder: $candidate" -ForegroundColor Red
@@ -1058,12 +1140,18 @@ if ($askBackupDir) {
     }
 }
 
-if ($Mode -ne 'Import' -and ($DryRun -or $PSBoundParameters.ContainsKey('MoveObjects') -or $PSBoundParameters.ContainsKey('ApplyPermissions'))) {
-    Write-Host '  [WARN] -MoveObjects, -ApplyPermissions and -DryRun only apply in Import mode and will be ignored.' -ForegroundColor Yellow
+if ($Mode -ne 'Import' -and ($PSBoundParameters.ContainsKey('MoveObjects') -or $PSBoundParameters.ContainsKey('ApplyPermissions'))) {
+    Write-Host '  [WARN] -MoveObjects and -ApplyPermissions only apply in Import mode and will be ignored.' -ForegroundColor Yellow
+}
+if ($DryRun -and $Mode -notin @('Import', 'Revert')) {
+    Write-Host "  [WARN] -DryRun only applies in Import and Revert mode$(if ($Mode -eq 'Compare') { ' (Compare never changes anything)' }) and will be ignored." -ForegroundColor Yellow
 }
 
-if ($Mode -eq 'Import' -and $Report) {
+if ($Mode -ne 'Export' -and $Report) {
     Write-Host '  [WARN] -Report only applies in Export mode and will be ignored.' -ForegroundColor Yellow
+}
+if ($Mode -eq 'Revert' -and $Csv) {
+    Write-Host '  [WARN] -Csv does not apply in Revert mode and will be ignored.' -ForegroundColor Yellow
 }
 
 # --- Credential Management ------------------------------------------------------
@@ -1087,7 +1175,7 @@ if ($ResetCredentials -or -not (Test-Path $CredentialPath)) {
 }
 
 # --- Connect to vCenter ---------------------------------------------------------
-Write-Log "===== VI Folder Manager started (Mode: $Mode$(if ($DryRun -and $Mode -eq 'Import') { ', DRY RUN' })) ====="
+Write-Log "===== VI Folder Manager started (Mode: $Mode$(if ($DryRun -and $Mode -in @('Import', 'Revert')) { ', DRY RUN' })) ====="
 Write-Log "vCenter:          $vCenterServer"
 Write-Log "Backup Directory: $BackupDirectory"
 Write-Log "Log File:         $LogFile"
@@ -1436,14 +1524,178 @@ if ($Mode -eq 'Export') {
 # =============================================================================
 # IMPORT
 # =============================================================================
-if ($Mode -eq 'Import') {
-    Write-Log '--- IMPORT MODE ---'
+# Undo journal (#22): every real import records what it changed, so Revert
+# can undo it. Written after each folder type, at the end, and when the run
+# stops on an unexpected error.
+$script:UndoJournal     = $null
+$script:UndoJournalPath = $null
+function Save-UndoJournal {
+    $j = $script:UndoJournal
+    if ($null -eq $j -or -not $script:UndoJournalPath) { return }
+    if (($j.Folders.Count + $j.Moves.Count + $j.Permissions.Count) -eq 0) { return }
+    $out = [pscustomobject]@{
+        Tool                = 'VIFolderManager'
+        Kind                = 'UndoJournal'
+        ToolVersion         = $scriptVersion
+        CreatedAt           = $j.CreatedAt
+        vCenter             = $j.vCenter
+        vCenterInstanceUuid = $j.vCenterInstanceUuid
+        Datacenter          = $j.Datacenter
+        DatacenterId        = $j.DatacenterId
+        ExportFile          = $j.ExportFile
+        Folders             = $j.Folders.ToArray()
+        Moves               = $j.Moves.ToArray()
+        Permissions         = $j.Permissions.ToArray()
+    }
+    ConvertTo-Json -InputObject $out -Depth 6 | Set-Content -Path $script:UndoJournalPath -Encoding UTF8
+}
+
+# =============================================================================
+# COMPARE (#23): read-only delta between an export and a live datacenter
+# =============================================================================
+$script:CompareDiffs = 0
+function Invoke-FolderCompare {
+    # Matches as Import does: folders by path, objects by type and name.
+    # Export IDs are shown, not used: they differ on another vCenter.
+    param($Data, $TargetDc, [string[]]$Types, $ExportItem)
+    $rows = [System.Collections.Generic.List[object]]::new()
+    function Add-Diff {
+        param([string]$Category, [string]$FolderType, [string]$Path, [string]$ObjectType = '', [string]$Name = '', [string]$Export = '', [string]$Target = '')
+        $rows.Add([pscustomobject]@{ Category = $Category; FolderType = $FolderType; Path = $Path; ObjectType = $ObjectType; Name = $Name; Export = $Export; Target = $Target })
+        $what = if ($Name) { "$ObjectType '$Name'" } else { $Path }
+        Write-Log ("  {0,-18} {1}: {2}{3}{4}" -f $Category, $FolderType, $what,
+            $(if ($Export) { " | export: $Export" } else { '' }), $(if ($Target) { " | target: $Target" } else { '' })) -FileOnly
+    }
+    function Format-Perm { param($P) return "$($P.Role)$(if ($P.Propagate) { ', propagate' } else { ', this object only' })" }
+
+    $roleNameById = @{}
+    foreach ($r in $authManager.RoleList) { $roleNameById[[int]$r.RoleId] = $r.Name }
+    $index     = Get-FolderIndex -DatacenterView $TargetDc
+    $permIndex = Get-PermissionIndex
+    $summary   = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($t in $Types) {
+        $typeData = @($Data.FolderTypes | Where-Object { $_.Type -eq $t })[0]
+        Write-Log "--- $t folders ---"
+        $rootRef = $TargetDc.($folderTypeMap[$t].RootProperty)
+        $tree    = Get-FolderTree -RootMoRef $rootRef -Index $index -Type $t -SkipSystemFolders:(-not $IncludeSystemFolders)
+        $targetByPath = @{}
+        $pathById     = @{}
+        foreach ($f in $tree.Folders) { $targetByPath[(Get-PathKey $f.Path)] = $f; $pathById[$f.MoRef.Value] = @($f.Path) }
+        $exportByPath = @{}
+        foreach ($f in @($typeData.Folders)) { $exportByPath[(Get-PathKey (ConvertTo-PathArray $f.Path))] = $f }
+        $c = @{ FolderMissing = 0; FolderExtra = 0; ObjectElsewhere = 0; ObjectNotFound = 0; PermMissing = 0; PermExtra = 0; PermDiffers = 0 }
+
+        # 1. Folders
+        foreach ($k in $exportByPath.Keys) {
+            if (-not $targetByPath.ContainsKey($k)) {
+                $c.FolderMissing++
+                $f = $exportByPath[$k]
+                Add-Diff -Category 'FolderMissing' -FolderType $t -Path (Format-Path (ConvertTo-PathArray $f.Path)) -Export $(if ($f.PSObject.Properties.Name -contains 'Id') { $f.Id } else { 'present' })
+            }
+        }
+        foreach ($k in $targetByPath.Keys) {
+            if (-not $exportByPath.ContainsKey($k)) {
+                $c.FolderExtra++
+                $f = $targetByPath[$k]
+                Add-Diff -Category 'FolderExtra' -FolderType $t -Path (Format-Path $f.Path) -Target $f.MoRef.Value
+            }
+        }
+
+        # 2. Objects: where does each exported object sit on the target?
+        $objIndex = @{}
+        foreach ($mt in $folderTypeMap[$t].MemberTypes) {
+            foreach ($v in @(Get-View -Server $viConn -ViewType $mt -SearchRoot $TargetDc.MoRef -Property Name, Parent)) {
+                if ($v.MoRef.Type -ne $mt) { continue }
+                $k = "$mt|$($v.Name)"
+                if (-not $objIndex.ContainsKey($k)) { $objIndex[$k] = New-Object System.Collections.Generic.List[object] }
+                $objIndex[$k].Add($v)
+            }
+        }
+        foreach ($m in @($typeData.Members)) {
+            $path = ConvertTo-PathArray $m.Path
+            $k    = "$($m.Type)|$($m.Name)"
+            if (-not $objIndex.ContainsKey($k)) {
+                $c.ObjectNotFound++
+                Add-Diff -Category 'ObjectNotFound' -FolderType $t -Path (Format-Path $path) -ObjectType $m.Type -Name $m.Name -Export (Format-Path $path)
+                continue
+            }
+            $where = @($objIndex[$k] | ForEach-Object {
+                if ($null -ne $_.Parent -and $pathById.ContainsKey($_.Parent.Value)) { Format-Path $pathById[$_.Parent.Value] }
+                elseif ($null -ne $_.Parent -and $_.Parent.Type -ne 'Folder') { "(in $($_.Parent.Type) $($_.Parent.Value))" }
+                else { '(system folder)' }
+            })
+            if ($where -contains (Format-Path $path)) { continue }
+            $c.ObjectElsewhere++
+            Add-Diff -Category 'ObjectElsewhere' -FolderType $t -Path (Format-Path $path) -ObjectType $m.Type -Name $m.Name -Export (Format-Path $path) -Target ($where -join '; ')
+        }
+
+        # 3. Permissions on folders present on both sides. The hidden root
+        # folder is left out: vCenter refuses permissions there via the API.
+        $rootSkipped = 0
+        foreach ($k in $exportByPath.Keys) {
+            if (-not $targetByPath.ContainsKey($k)) { continue }
+            $ef   = $exportByPath[$k]
+            $path = ConvertTo-PathArray $ef.Path
+            if ($path.Count -eq 0) { $rootSkipped += @($ef.Permissions | Where-Object { $null -ne $_ }).Count; continue }
+            $tf   = $targetByPath[$k]
+            $exp  = @{}
+            foreach ($p in @($ef.Permissions | Where-Object { $null -ne $_ })) { $exp[$p.Principal.ToLowerInvariant()] = $p }
+            $tgt  = @{}
+            # Get-FolderPermissions returns ,$list: assign it, never wrap it in @()
+            $tPerms = Get-FolderPermissions -MoRef $tf.MoRef -RoleNameById $roleNameById -PermissionIndex $permIndex
+            foreach ($p in $tPerms) { if ($null -ne $p) { $tgt[$p.Principal.ToLowerInvariant()] = $p } }
+            foreach ($pk in $exp.Keys) {
+                $ep = $exp[$pk]
+                if (-not $tgt.ContainsKey($pk)) {
+                    $c.PermMissing++
+                    Add-Diff -Category 'PermissionMissing' -FolderType $t -Path (Format-Path $path) -ObjectType 'Permission' -Name $ep.Principal -Export (Format-Perm $ep)
+                    continue
+                }
+                $tp = $tgt[$pk]
+                if ($tp.Role -ne $ep.Role -or [bool]$tp.Propagate -ne [bool]$ep.Propagate) {
+                    $c.PermDiffers++
+                    Add-Diff -Category 'PermissionDiffers' -FolderType $t -Path (Format-Path $path) -ObjectType 'Permission' -Name $ep.Principal -Export (Format-Perm $ep) -Target (Format-Perm $tp)
+                }
+            }
+            foreach ($pk in $tgt.Keys) {
+                if ($exp.ContainsKey($pk)) { continue }
+                $c.PermExtra++
+                Add-Diff -Category 'PermissionExtra' -FolderType $t -Path (Format-Path $path) -ObjectType 'Permission' -Name $tgt[$pk].Principal -Target (Format-Perm $tgt[$pk])
+            }
+        }
+        if ($rootSkipped -gt 0) { Write-Log "  $rootSkipped permission(s) on the hidden $t root folder not compared (not settable via the API)." -FileOnly }
+
+        $n = ($c.Values | Measure-Object -Sum).Sum
+        $script:CompareDiffs += $n
+        $line = "$t`: folders $($c.FolderMissing) missing on target, $($c.FolderExtra) extra; objects $($c.ObjectElsewhere) in another folder, $($c.ObjectNotFound) not found; permissions $($c.PermMissing) missing, $($c.PermExtra) extra, $($c.PermDiffers) different."
+        $summary.Add($line)
+        Write-Log "  $n difference(s)" -Level $(if ($n -gt 0) { 'WARNING' } else { 'SUCCESS' })
+    }
+
+    Write-Log '--- Compare summary ---'
+    foreach ($l in $summary) { Write-Log $l -Level $(if ($l -match ' [1-9]\d* (missing|extra|in another|not found|different)') { 'WARNING' } else { 'SUCCESS' }) }
+    if ($script:CompareDiffs -eq 0) {
+        Write-Log "No differences between $($ExportItem.Name) and datacenter '$($TargetDc.Name)'." -Level SUCCESS
+    } else {
+        Write-Log "$($script:CompareDiffs) difference(s) in total; every one is listed in the log file$(if (-not $Csv) { ' (or use -Csv for a list)' })." -Level WARNING
+    }
+    if ($Csv) {
+        $safeTarget = $TargetDc.Name -replace '[\\/:*?"<>|]', '_'
+        $csvPath    = Join-Path $ExportItem.DirectoryName ("{0}_compare-{1}_{2}.csv" -f [System.IO.Path]::GetFileNameWithoutExtension($ExportItem.Name), $safeTarget, $timestamp)
+        @($rows) | Sort-Object FolderType, Category, Path, Name | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+        Write-Log "Compare list: $csvPath ($($rows.Count) row(s))" -Level SUCCESS
+    }
+}
+
+if ($Mode -in @('Import', 'Compare')) {
+    Write-Log "--- $($Mode.ToUpper()) MODE ---"
     if (-not $importFile -and -not (Test-Path -Path $BackupDirectory)) {
         Write-Log "Backup directory does not exist: $BackupDirectory" -Level ERROR
         Disconnect-VIServer -Server $viConn -Confirm:$false
         exit 1
     }
-    $allJson = if ($importFile) { @() } else { @(Get-ChildItem -Path $BackupDirectory -Filter '*.json' -File | Sort-Object Name) }
+    $allJson = if ($importFile) { @() } else { @(Get-ChildItem -Path $BackupDirectory -Filter '*.json' -File | Where-Object { Test-ExportFileName $_.Name } | Sort-Object Name) }
     $fileChoice = $null
     if ($importFile) {
         # Chosen directly (#21): full path in -ExportFile, F or a .json path at the folder question
@@ -1470,9 +1722,9 @@ if ($Mode -eq 'Import') {
         $fileItems  = @($allJson | ForEach-Object { [pscustomobject]@{ Label = $_.Name; Name = $_.Name; Item = $_ } })
         $fileCmds   = if (Test-FolderDialogAvailable) { @{ B = 'pick an export file anywhere in the Windows file dialog' } } else { @{} }
         while ($true) {
-            $fileChoice = Select-SingleItem -Items $fileItems -DisplayProperty 'Label' -Title 'Select folder export to IMPORT' -Filter -Commands $fileCmds
+            $fileChoice = Select-SingleItem -Items $fileItems -DisplayProperty 'Label' -Title "Select folder export to $($Mode.ToUpper())" -Filter -Commands $fileCmds
             if (-not $fileChoice -or -not ($fileChoice.PSObject.Properties.Name -contains 'Command')) { break }
-            $picked = Select-FileDialog -Title 'Select the folder export (.json) to import' -StartPath $BackupDirectory
+            $picked = Select-FileDialog -Title 'Select the folder export (.json)' -StartPath $BackupDirectory
             if ($picked) { $fileChoice = [pscustomobject]@{ Item = (Get-Item -LiteralPath $picked) }; break }
             Write-Host '  No file chosen.' -ForegroundColor Yellow
         }
@@ -1483,7 +1735,8 @@ if ($Mode -eq 'Import') {
     if ($fileChoice) {
         try {
             $data = Get-Content -Path $fileChoice.FullName -Raw | ConvertFrom-Json
-            if (-not ($data.PSObject.Properties.Name -contains 'Tool') -or $data.Tool -ne 'VIFolderManager') {
+            if (-not ($data.PSObject.Properties.Name -contains 'Tool') -or $data.Tool -ne 'VIFolderManager' -or
+                -not ($data.PSObject.Properties.Name -contains 'FolderTypes')) {
                 Add-RunFailure -Action 'Read' -Name $fileChoice.Name -Reason 'not a VIFolderManager export'
                 $data = $null
             }
@@ -1507,7 +1760,8 @@ if ($Mode -eq 'Import') {
             $dcChoice = @($dcItems | Where-Object { $_.Item.Name -eq $Datacenter[0] })[0]
             if (-not $dcChoice) { Stop-UnknownDatacenter -Name $Datacenter[0] -Views $dcViews }
         } else {
-            $dcChoice = Select-SingleItem -Items $dcItems -DisplayProperty 'Label' -Title 'Select datacenter to IMPORT into'
+            $dcTitle  = if ($Mode -eq 'Compare') { 'Select datacenter to COMPARE with' } else { 'Select datacenter to IMPORT into' }
+            $dcChoice = Select-SingleItem -Items $dcItems -DisplayProperty 'Label' -Title $dcTitle
         }
 
         # Folder types present in the file
@@ -1521,7 +1775,12 @@ if ($Mode -eq 'Import') {
         }
 
         if (-not $dcChoice -or $types.Count -eq 0) {
-            Write-Log 'No target datacenter or folder type selected. Skipping import.' -Level WARNING
+            Write-Log "No target datacenter or folder type selected. Skipping $($Mode.ToLower())." -Level WARNING
+        }
+        elseif ($Mode -eq 'Compare') {
+            $targetDc = $dcChoice.Item
+            Write-Log "Compare with datacenter: $($targetDc.Name); folder types: $($types -join ', ') (read-only)"
+            Invoke-FolderCompare -Data $data -TargetDc $targetDc -Types $types -ExportItem $fileChoice
         }
         else {
             $targetDc = $dcChoice.Item
@@ -1561,6 +1820,23 @@ if ($Mode -eq 'Import') {
                 # new child folder (#16)
                 $parentViews = @{}
 
+                # Undo journal (#22), not in a dry run
+                if (-not $DryRun) {
+                    $safeTarget = $targetDc.Name -replace '[\\/:*?"<>|]', '_'
+                    $script:UndoJournalPath = Join-Path $fileChoice.DirectoryName ("{0}_import-{1}_{2}{3}" -f [System.IO.Path]::GetFileNameWithoutExtension($fileChoice.Name), $safeTarget, $timestamp, $undoSuffix)
+                    $script:UndoJournal = [pscustomobject]@{
+                        CreatedAt           = (Get-Date -Format 'o')
+                        vCenter             = $vCenterServer
+                        vCenterInstanceUuid = $serviceInstance.Content.About.InstanceUuid
+                        Datacenter          = $targetDc.Name
+                        DatacenterId        = $targetDc.MoRef.Value
+                        ExportFile          = $fileChoice.Name
+                        Folders             = [System.Collections.Generic.List[object]]::new()
+                        Moves               = [System.Collections.Generic.List[object]]::new()
+                        Permissions         = [System.Collections.Generic.List[object]]::new()
+                    }
+                }
+
                 function Resolve-TargetFolder {
                     # Returns the MoRef of the folder at $Path, creating missing
                     # folders on the way. Returns 'DRYRUN' for folders that would
@@ -1590,6 +1866,9 @@ if ($Mode -eq 'Import') {
                             $newRef     = $parentView.CreateFolder([string]$Path[$i])
                             Write-Log "Created folder $(Format-Path $prefix)" -Level SUCCESS
                             $stats.Created++
+                            if ($script:UndoJournal) {
+                                $script:UndoJournal.Folders.Add([pscustomobject]@{ FolderType = $t; Path = @($prefix); Id = $newRef.Value })
+                            }
                             $PathMap[$key] = $newRef
                             $current = $newRef
                         } catch {
@@ -1607,6 +1886,7 @@ if ($Mode -eq 'Import') {
                 foreach ($t in $types) {
                     $typeNo++
                     Show-Progress -Id 1 -Activity "Import into datacenter '$($targetDc.Name)'" -Index $typeNo -Total @($types).Count -Item "$t folders"
+                    Save-UndoJournal   # what the previous folder type changed
                     $typeData = @($data.FolderTypes | Where-Object { $_.Type -eq $t })[0]
                     Write-Log "--- $t folders ---"
 
@@ -1614,7 +1894,9 @@ if ($Mode -eq 'Import') {
                     $rootRef  = $targetDc.($folderTypeMap[$t].RootProperty)
                     $existing = Get-FolderTree -RootMoRef $rootRef -Index $targetIndex -Type $t
                     $pathMap  = New-Object 'System.Collections.Generic.Dictionary[string,object]'
-                    foreach ($f in $existing.Folders) { $pathMap[(Get-PathKey $f.Path)] = $f.MoRef }
+                    # Folder MoRef -> path, for the original folder in the undo journal (#22)
+                    $pathById = @{}
+                    foreach ($f in $existing.Folders) { $pathMap[(Get-PathKey $f.Path)] = $f.MoRef; $pathById[$f.MoRef.Value] = @($f.Path) }
 
                     # 1. Folders (parents first)
                     $folderEntries = @($typeData.Folders | Sort-Object { (ConvertTo-PathArray $_.Path).Count })
@@ -1720,6 +2002,19 @@ if ($Mode -eq 'Import') {
                                 $folderView.MoveIntoFolder([VMware.Vim.ManagedObjectReference[]]@($obj.MoRef))
                                 Write-Log "Moved $($m.Type) '$($m.Name)' to $(Format-Path $path)" -Level SUCCESS
                                 $stats.Moved++
+                                if ($script:UndoJournal) {
+                                    $fromPath = if ($pathById.ContainsKey($obj.Parent.Value)) { $pathById[$obj.Parent.Value] } else { $null }
+                                    $script:UndoJournal.Moves.Add([pscustomobject]@{
+                                        FolderType   = $t
+                                        Type         = $m.Type
+                                        Name         = $m.Name
+                                        Id           = $obj.MoRef.Value
+                                        FromFolderId = $obj.Parent.Value
+                                        FromPath     = $fromPath
+                                        ToFolderId   = $target.Value
+                                        ToPath       = @($path)
+                                    })
+                                }
                             } catch {
                                 Add-RunFailure -Action 'Move' -Name "$($m.Type) '$($m.Name)' to $(Format-Path $path)" -Reason (Get-FailReason $_)
                                 $stats.MoveFail++
@@ -1787,9 +2082,35 @@ if ($Mode -eq 'Import') {
                                     $perm.Group     = [bool]$p.Group
                                     $perm.RoleId    = $roleId
                                     $perm.Propagate = [bool]$p.Propagate
+                                    # vCenter keeps one permission per principal per entity:
+                                    # setting one replaces what that principal had here (#22)
+                                    $replaced = @($current | Where-Object { $null -ne $_ -and $_.Principal -eq $p.Principal })[0]
                                     $authManager.SetEntityPermissions($target, [VMware.Vim.Permission[]]@($perm))
                                     Write-Log "Set permission $label" -Level SUCCESS
                                     $stats.PermSet++
+                                    if ($script:UndoJournal) {
+                                        $was = $null
+                                        if ($replaced) {
+                                            $wasRole = @($authManager.RoleList | Where-Object { $_.RoleId -eq $replaced.RoleId })[0]
+                                            $was = [pscustomobject]@{
+                                                Role      = if ($wasRole) { $wasRole.Name } else { "roleId:$($replaced.RoleId)" }
+                                                RoleId    = [int]$replaced.RoleId
+                                                Group     = [bool]$replaced.Group
+                                                Propagate = [bool]$replaced.Propagate
+                                            }
+                                        }
+                                        $script:UndoJournal.Permissions.Add([pscustomobject]@{
+                                            FolderType = $t
+                                            Path       = @($path)
+                                            FolderId   = $target.Value
+                                            Principal  = $p.Principal
+                                            Group      = [bool]$p.Group
+                                            Role       = $p.Role
+                                            RoleId     = $roleId
+                                            Propagate  = [bool]$p.Propagate
+                                            Replaced   = $was
+                                        })
+                                    }
                                 } catch {
                                     Add-RunFailure -Action 'Set permission' -Name $label -Reason "$(Get-FailReason $_) (check that the principal exists in this vCenter's identity source)"
                                     $stats.PermFail++
@@ -1801,6 +2122,16 @@ if ($Mode -eq 'Import') {
 
                 Complete-Progress -Id 2
                 Complete-Progress -Id 1
+
+                if ($script:UndoJournal) {
+                    $j = $script:UndoJournal
+                    if (($j.Folders.Count + $j.Moves.Count + $j.Permissions.Count) -gt 0) {
+                        Save-UndoJournal
+                        Write-Log "Undo journal: $($script:UndoJournalPath) ($($j.Folders.Count) folder(s) created, $($j.Moves.Count) object(s) moved, $($j.Permissions.Count) permission(s) set; undo with -Mode Revert)" -Level SUCCESS
+                    } else {
+                        Write-Log 'Nothing changed, so no undo journal was written.'
+                    }
+                }
 
                 if ($Csv) {
                     $safeTarget = $targetDc.Name -replace '[\\/:*?"<>|]', '_'
@@ -1832,6 +2163,255 @@ if ($Mode -eq 'Import') {
 }
 
 # =============================================================================
+# REVERT (#22): undo an import from its undo journal
+# =============================================================================
+# Order (decided 2026-11-25): permissions back, objects back to their original
+# folder (only when still in the folder the import put them in), created
+# folders removed only when empty, deepest first. A folder with content stays.
+if ($Mode -eq 'Revert') {
+    Write-Log '--- REVERT MODE ---'
+    $journalFile = $null
+    if ($importFile) {
+        $journalFile = $importFile
+    }
+    elseif (-not (Test-Path -Path $BackupDirectory)) {
+        Write-Log "Backup directory does not exist: $BackupDirectory" -Level ERROR
+    }
+    else {
+        $allUndo = @(Get-ChildItem -Path $BackupDirectory -Filter "*$undoSuffix" -File | Sort-Object LastWriteTime -Descending)
+        if ($UndoFile) {
+            $pattern = if ($UndoFile -like '*.json') { $UndoFile } else { "$UndoFile$undoSuffix" }
+            $hits = @($allUndo | Where-Object { $_.Name -like $pattern })
+            if ($hits.Count -eq 0) { Write-Log "No undo journal matches '$UndoFile' in '$BackupDirectory'." -Level ERROR }
+            else {
+                $journalFile = $hits[0]
+                if ($hits.Count -gt 1) { Write-Log "'$UndoFile' matches $($hits.Count) journals; using the newest: $($journalFile.Name)" -Level WARNING }
+            }
+        }
+        elseif ($allUndo.Count -eq 0) {
+            Write-Log "No undo journals (*$undoSuffix) in '$BackupDirectory'. Only imports made with version 1.9.0 or later can be reverted." -Level WARNING
+        }
+        else {
+            $items = @($allUndo | ForEach-Object { [pscustomobject]@{ Label = "$($_.Name)  ($($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))"; Item = $_ } })
+            $pick  = Select-SingleItem -Items $items -DisplayProperty 'Label' -Title 'Select the import to REVERT (newest first)' -Filter
+            if ($pick) { $journalFile = $pick.Item }
+        }
+    }
+
+    $journal = $null
+    if ($journalFile) {
+        try {
+            $journal = Get-Content -Path $journalFile.FullName -Raw | ConvertFrom-Json
+            if (-not ($journal.PSObject.Properties.Name -contains 'Kind') -or $journal.Kind -ne 'UndoJournal') {
+                Add-RunFailure -Action 'Read' -Name $journalFile.Name -Reason 'not a VIFolderManager undo journal'
+                $journal = $null
+            }
+        } catch {
+            Add-RunFailure -Action 'Read' -Name $journalFile.Name -Reason $_.Exception.Message
+            $journal = $null
+        }
+    }
+
+    $dcView = $null
+    if ($journal) {
+        Write-Log "Undo journal: $($journalFile.FullName) (import of $($journal.ExportFile) into datacenter '$($journal.Datacenter)' on $($journal.vCenter), $($journal.CreatedAt))"
+        # MoRef IDs only mean something on the vCenter that made them
+        $myUuid = $serviceInstance.Content.About.InstanceUuid
+        if ($journal.vCenterInstanceUuid -and $journal.vCenterInstanceUuid -ne $myUuid) {
+            Write-Log "This journal belongs to another vCenter ($($journal.vCenter)); connect to that one to revert it." -Level ERROR
+            $script:RunFailures.Add([pscustomobject]@{ Action = 'Read'; Name = $journalFile.Name; Reason = 'other vCenter' })
+        }
+        else {
+            $dcView = @(Get-DatacenterViews | Where-Object { $_.MoRef.Value -eq $journal.DatacenterId })[0]
+            if (-not $dcView) {
+                Write-Log "Datacenter '$($journal.Datacenter)' ($($journal.DatacenterId)) no longer exists on $vCenterServer." -Level ERROR
+                $script:RunFailures.Add([pscustomobject]@{ Action = 'Read'; Name = $journalFile.Name; Reason = 'datacenter gone' })
+            }
+            elseif ($journal.PSObject.Properties.Name -contains 'RevertedAt') {
+                Write-Log "This import was already reverted on $($journal.RevertedAt); running it again only redoes what is still left." -Level WARNING
+            }
+        }
+    }
+
+    if ($dcView) {
+        $jFolders = @($journal.Folders | Where-Object { $null -ne $_ })
+        $jMoves   = @($journal.Moves | Where-Object { $null -ne $_ })
+        $jPerms   = @($journal.Permissions | Where-Object { $null -ne $_ })
+        Write-Log "The import set $($jPerms.Count) permission(s), moved $($jMoves.Count) object(s) and created $($jFolders.Count) folder(s)."
+
+        $proceed = $true
+        if ($UndoFile -and -not $DryRun) {
+            Write-Log 'Unattended revert (-UndoFile given): no Proceed question.'
+        }
+        elseif (-not $DryRun) {
+            $answer = Read-Input "  Revert this import in datacenter '$($dcView.Name)'? (y/N)"
+            if ($answer -notmatch '^[Yy]') { Write-Log 'Revert cancelled by user.' -Level WARNING; $proceed = $false }
+        }
+
+        if ($proceed) {
+            $rs = @{ PermUndone = 0; PermRestored = 0; PermChanged = 0; PermGone = 0; PermFail = 0
+                     Moved = 0; MoveChanged = 0; MoveGone = 0; MoveFail = 0
+                     FolderRemoved = 0; FolderNotEmpty = 0; FolderGone = 0; FolderFail = 0 }
+            $roleIdByName = @{}
+            foreach ($r in $authManager.RoleList) { $roleIdByName[$r.Name] = [int]$r.RoleId }
+            $index = Get-FolderIndex -DatacenterView $dcView
+
+            # 1. Permissions, last set first
+            $pNo = 0
+            for ($i = $jPerms.Count - 1; $i -ge 0; $i--) {
+                $jp = $jPerms[$i]; $pNo++
+                $label = "$($jp.Principal) as '$($jp.Role)' on $(Format-Path (ConvertTo-PathArray $jp.Path))"
+                Show-Progress -Id 1 -Activity 'Reverting permissions' -Index $pNo -Total $jPerms.Count -Item $label
+                if (-not $index.ContainsKey($jp.FolderId)) { $rs.PermGone++; Write-Log "Skipped permission ${label}: the folder no longer exists." -FileOnly; continue }
+                $ref = $index[$jp.FolderId].MoRef
+                try { $now = @($authManager.RetrieveEntityPermissions($ref, $false) | Where-Object { $null -ne $_ -and $_.Principal -eq $jp.Principal })[0] }
+                catch { $now = $null }
+                if (-not $now) { $rs.PermGone++; Write-Log "Skipped permission ${label}: no longer set." -FileOnly; continue }
+                if ($now.RoleId -ne $jp.RoleId -or [bool]$now.Propagate -ne [bool]$jp.Propagate) {
+                    $rs.PermChanged++
+                    Write-Log "Skipped permission ${label}: changed since the import, left as it is." -Level WARNING
+                    continue
+                }
+                $was = $jp.Replaced
+                if ($was) {
+                    $wasRoleId = if ($roleIdByName.ContainsKey($was.Role)) { $roleIdByName[$was.Role] } else { [int]$was.RoleId }
+                    $wasLabel  = "$($jp.Principal) as '$($was.Role)' on $(Format-Path (ConvertTo-PathArray $jp.Path))"
+                    if ($DryRun) { Write-Log "[DryRun] Would put back permission $wasLabel (replaced by the import)"; $rs.PermRestored++; continue }
+                    try {
+                        $perm = New-Object VMware.Vim.Permission
+                        $perm.Principal = $jp.Principal
+                        $perm.Group     = [bool]$was.Group
+                        $perm.RoleId    = $wasRoleId
+                        $perm.Propagate = [bool]$was.Propagate
+                        $authManager.SetEntityPermissions($ref, [VMware.Vim.Permission[]]@($perm))
+                        Write-Log "Put back permission $wasLabel" -Level SUCCESS
+                        $rs.PermRestored++
+                    } catch {
+                        Add-RunFailure -Action 'Revert permission' -Name $wasLabel -Reason (Get-FailReason $_)
+                        $rs.PermFail++
+                    }
+                }
+                else {
+                    if ($DryRun) { Write-Log "[DryRun] Would remove permission $label"; $rs.PermUndone++; continue }
+                    try {
+                        $authManager.RemoveEntityPermission($ref, $jp.Principal, [bool]$now.Group)
+                        Write-Log "Removed permission $label" -Level SUCCESS
+                        $rs.PermUndone++
+                    } catch {
+                        Add-RunFailure -Action 'Revert permission' -Name $label -Reason (Get-FailReason $_)
+                        $rs.PermFail++
+                    }
+                }
+            }
+            Complete-Progress -Id 1
+
+            # 2. Objects back to their original folder, last moved first
+            $objById = @{}
+            if ($jMoves.Count -gt 0) {
+                foreach ($mt in @($jMoves | ForEach-Object { $_.Type } | Select-Object -Unique)) {
+                    foreach ($v in @(Get-View -Server $viConn -ViewType $mt -SearchRoot $dcView.MoRef -Property Name, Parent)) { $objById[$v.MoRef.Value] = $v }
+                }
+            }
+            $mNo = 0
+            for ($i = $jMoves.Count - 1; $i -ge 0; $i--) {
+                $jm = $jMoves[$i]; $mNo++
+                $back  = if ($null -ne $jm.FromPath) { Format-Path (ConvertTo-PathArray $jm.FromPath) } else { "folder $($jm.FromFolderId)" }
+                $label = "$($jm.Type) '$($jm.Name)' back to $back"
+                Show-Progress -Id 1 -Activity 'Moving objects back' -Index $mNo -Total $jMoves.Count -Item $jm.Name
+                if (-not $objById.ContainsKey($jm.Id)) { $rs.MoveGone++; Write-Log "Skipped ${label}: the object is no longer in this datacenter." -FileOnly; continue }
+                $obj = $objById[$jm.Id]
+                if ($null -eq $obj.Parent -or $obj.Parent.Value -ne $jm.ToFolderId) {
+                    $rs.MoveChanged++
+                    Write-Log "Skipped ${label}: moved since the import (no longer in $(Format-Path (ConvertTo-PathArray $jm.ToPath))), left where it is." -Level WARNING
+                    continue
+                }
+                if (-not $index.ContainsKey($jm.FromFolderId)) {
+                    $rs.MoveGone++
+                    Write-Log "Skipped ${label}: the original folder no longer exists." -Level WARNING
+                    continue
+                }
+                if ($DryRun) { Write-Log "[DryRun] Would move $label"; $rs.Moved++; continue }
+                try {
+                    $index[$jm.FromFolderId].MoveIntoFolder([VMware.Vim.ManagedObjectReference[]]@($obj.MoRef))
+                    Write-Log "Moved $label" -Level SUCCESS
+                    $rs.Moved++
+                } catch {
+                    Add-RunFailure -Action 'Revert move' -Name $label -Reason (Get-FailReason $_)
+                    $rs.MoveFail++
+                }
+            }
+            Complete-Progress -Id 1
+
+            # 3. Created folders, deepest first, only when empty. In a dry run
+            # the objects that would move back count as gone.
+            $leaving = @{}
+            if ($DryRun) {
+                foreach ($jm in $jMoves) {
+                    if ($objById.ContainsKey($jm.Id) -and $null -ne $objById[$jm.Id].Parent -and $objById[$jm.Id].Parent.Value -eq $jm.ToFolderId -and $index.ContainsKey($jm.FromFolderId)) { $leaving[$jm.Id] = $true }
+                }
+            }
+            else {
+                # Re-read the folders: the moves above changed their content
+                $index = Get-FolderIndex -DatacenterView $dcView
+            }
+            $removed = @{}
+            $ordered = @($jFolders | Sort-Object { @(ConvertTo-PathArray $_.Path).Count } -Descending)
+            $fNo = 0
+            foreach ($jf in $ordered) {
+                $fNo++
+                $label = "$($jf.FolderType):$(Format-Path (ConvertTo-PathArray $jf.Path))"
+                Show-Progress -Id 1 -Activity 'Removing created folders (empty ones only)' -Index $fNo -Total $ordered.Count -Item $label
+                if (-not $index.ContainsKey($jf.Id)) { $rs.FolderGone++; Write-Log "Skipped folder ${label}: no longer exists." -FileOnly; continue }
+                $fv   = $index[$jf.Id]
+                $left = @($fv.ChildEntity | Where-Object { $null -ne $_ -and -not $removed.ContainsKey($_.Value) -and -not $leaving.ContainsKey($_.Value) })
+                if ($left.Count -gt 0) {
+                    $rs.FolderNotEmpty++
+                    Write-Log "Kept folder ${label}: not empty ($($left.Count) item(s) in it)." -Level WARNING
+                    continue
+                }
+                if ($DryRun) { Write-Log "[DryRun] Would remove empty folder $label"; $rs.FolderRemoved++; $removed[$jf.Id] = $true; continue }
+                try {
+                    # Last check right before the remove: Destroy takes everything inside with it
+                    $fresh = Get-View -Server $viConn -Id $fv.MoRef -Property Name, ChildEntity
+                    if (@($fresh.ChildEntity | Where-Object { $null -ne $_ }).Count -gt 0) {
+                        $rs.FolderNotEmpty++
+                        Write-Log "Kept folder ${label}: not empty." -Level WARNING
+                        continue
+                    }
+                    $fresh.Destroy()
+                    Write-Log "Removed empty folder $label" -Level SUCCESS
+                    $rs.FolderRemoved++
+                    $removed[$jf.Id] = $true
+                } catch {
+                    Add-RunFailure -Action 'Remove folder' -Name $label -Reason (Get-FailReason $_)
+                    $rs.FolderFail++
+                }
+            }
+            Complete-Progress -Id 1
+
+            if (-not $DryRun) {
+                # Mark the journal, so a second revert says so
+                try {
+                    $journal | Add-Member -NotePropertyName RevertedAt -NotePropertyValue (Get-Date -Format 'o') -Force
+                    ConvertTo-Json -InputObject $journal -Depth 6 | Set-Content -Path $journalFile.FullName -Encoding UTF8
+                } catch {
+                    Write-Log "Could not mark the journal as reverted: $($_.Exception.Message)" -Level WARNING
+                }
+            }
+
+            $verb = if ($DryRun) { 'would be ' } else { '' }
+            Write-RunSummary -Line "Permissions: $($rs.PermUndone) ${verb}removed, $($rs.PermRestored) ${verb}put back, $($rs.PermChanged) changed since the import (left), $($rs.PermGone) already gone, $($rs.PermFail) failed." `
+                -Failed $rs.PermFail -Skipped $rs.PermChanged -Actions 'Revert permission'
+            Write-RunSummary -Line "Objects: $($rs.Moved) ${verb}moved back, $($rs.MoveChanged) moved since the import (left), $($rs.MoveGone) gone or original folder gone, $($rs.MoveFail) failed." `
+                -Failed $rs.MoveFail -Skipped $rs.MoveChanged -Actions 'Revert move'
+            Write-RunSummary -Line "Folders: $($rs.FolderRemoved) ${verb}removed, $($rs.FolderNotEmpty) kept (not empty), $($rs.FolderGone) already gone, $($rs.FolderFail) failed." `
+                -Failed $rs.FolderFail -Skipped $rs.FolderNotEmpty -Actions 'Remove folder'
+            if ($DryRun) { Write-Log 'Dry run: nothing was changed.' -Level WARNING }
+        }
+    }
+}
+
+# =============================================================================
 # DISCONNECT
 # =============================================================================
 Write-Log 'Disconnecting from vCenter...'
@@ -1845,3 +2425,5 @@ if ($script:RunFailures.Count -gt 0) {
 Write-Log '===== Script finished =====' -Level SUCCESS
 Write-Host "`n  Log file: $LogFile`n" -ForegroundColor DarkGray
 $script:LogWriter.Dispose()
+# Compare (#23): exit code 3 when the export and the target differ
+if ($Mode -eq 'Compare' -and $script:CompareDiffs -gt 0) { exit 3 }

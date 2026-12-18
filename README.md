@@ -279,3 +279,7 @@ Saved with `Export-Clixml` as `<vCenterServer>.cred` next to the script. On Wind
 ## Author
 
 Paul van Dieen – [hollebollevsan.nl](https://www.hollebollevsan.nl)
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Paul van Dieen.
